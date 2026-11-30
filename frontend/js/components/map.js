@@ -1,13 +1,12 @@
 /**
  * components/map.js
  *
- * The campus map at the centre of the dashboard: the OpenStreetMap
- * basemap, cropped to the area the theft reports cover, with the data
- * layers drawn on top. The map is built once and kept; a filter change
+ * The campus map that fills the dashboard: the OpenStreetMap basemap,
+ * turned to square the campus grid with the screen and cropped to the
+ * campus, with the data layers drawn on top. The map is built once and kept; a filter change
  * only redraws the overlays, so the reader's pan and zoom survive it.
  *
- * Layers are switched by the checkboxes on the map (STATE.mapLayers) and
- * narrowed by the filter shelf, like every other view.
+ * Layers are switched by the checkboxes on the map (STATE.mapLayers).
  */
 
 /** The Leaflet map and its parts, set once by createCampusMap. */
@@ -17,12 +16,12 @@ const CAMPUS_MAP = {
   overlays: null,
   /** One canvas for every route line: thousands of SVG paths are slow. */
   routeRenderer: null,
-  /** A second canvas, above the routes, for the facility-gap layer. */
-  gapRenderer: null,
   /** Building labels. They don't depend on filters, so they're built once. */
   labels: null,
   controls: null,
   legend: null,
+  /** The shade outside the cropped area, redrawn when the panel resizes. */
+  mask: null,
 };
 
 /**
@@ -49,28 +48,126 @@ function isDarkTheme() {
   return matchMedia("(prefers-color-scheme: dark)").matches;
 }
 
-/**
- * The area the map is cropped to: every theft zone, plus a margin.
- *
- * Theft reports reach the furthest from the core of campus, so their
- * extent decides how much map a reader gets. The margin keeps the routes
- * that run just past the outermost zones on the map.
- *
- * @param {Object} data Output of loadData.
- * @returns {L.LatLngBounds} The cropped area.
- */
-function campusBounds(data) {
-  const points = data.zoneFeatures.map((feature) => {
-    const [lon, lat] = feature.geometry.coordinates;
-    return [lat, lon];
-  });
-  const [[south, west], [north, east]] = [
-    [d3.min(points, (p) => p[0]), d3.min(points, (p) => p[1])],
-    [d3.max(points, (p) => p[0]), d3.max(points, (p) => p[1])],
-  ];
-  const pad = BASEMAP.boundsPadDegrees;
+/** Feet in a metre, for the margin in BASEMAP. */
+const FEET_PER_METRE = 3.28084;
 
-  return L.latLngBounds([south - pad, west - pad], [north + pad, east + pad]);
+/** Zoom level the campus frame is measured at; any level would do. */
+const FRAME_ZOOM = 16;
+
+/**
+ * Turns a projected point into screen orientation: the map's bearing,
+ * applied clockwise.
+ *
+ * @param {L.Point} point A projected point.
+ * @param {number} bearing Degrees clockwise.
+ * @returns {L.Point}
+ */
+function toScreenAxes(point, bearing) {
+  const angle = (bearing * Math.PI) / 180;
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  return L.point(point.x * cos - point.y * sin, point.x * sin + point.y * cos);
+}
+
+/**
+ * The campus area: a rectangle square to the turned map, around a point on
+ * each road that bounds campus (CAMPUS_FRAME), plus a margin.
+ *
+ * Measuring along the turned axes, rather than north and east, means the
+ * rectangle lines up with the screen.
+ *
+ * @param {L.Map} map The map.
+ * @returns {L.Bounds} The rectangle, in turned pixels at FRAME_ZOOM.
+ */
+function campusFrame(map) {
+  const anchors = CAMPUS_FRAME.anchors.map((anchor) => anchor.latLng);
+  const points = anchors.map((latLng) =>
+    toScreenAxes(map.project(latLng, FRAME_ZOOM), BASEMAP.bearing)
+  );
+
+  const centerLat = d3.mean(anchors, (latLng) => latLng[0]);
+  const metresPerPixel =
+    (40075016.686 * Math.cos((centerLat * Math.PI) / 180)) / 2 ** (FRAME_ZOOM + 8);
+  const pad = CAMPUS_FRAME.marginFt / FEET_PER_METRE / metresPerPixel;
+
+  const bounds = L.bounds(points);
+  return L.bounds(bounds.min.subtract([pad, pad]), bounds.max.add([pad, pad]));
+}
+
+/**
+ * Widens or deepens the campus frame, about its centre, to the shape of
+ * the map panel, so the whole frame fits and nothing past it is shaded.
+ *
+ * @param {L.Map} map The map.
+ * @param {L.Bounds} frame The campus frame, in turned pixels at FRAME_ZOOM.
+ * @returns {L.Bounds} The panel-shaped frame.
+ */
+function fitToPanel(map, frame) {
+  const size = map.getSize();
+  const extent = frame.getSize();
+  const panelAspect = size.x / size.y;
+
+  const half =
+    extent.x / extent.y > panelAspect
+      ? L.point(extent.x, extent.x / panelAspect).divideBy(2)
+      : L.point(extent.y * panelAspect, extent.y).divideBy(2);
+
+  const center = frame.getCenter();
+  return L.bounds(center.subtract(half), center.add(half));
+}
+
+/**
+ * A frame's corners on the ground.
+ *
+ * @param {L.Map} map The map.
+ * @param {L.Bounds} frame A frame, in turned pixels at FRAME_ZOOM.
+ * @returns {Array<L.LatLng>}
+ */
+function frameCorners(map, frame) {
+  const { min, max } = frame;
+  return [min, L.point(max.x, min.y), max, L.point(min.x, max.y)].map((point) =>
+    map.unproject(toScreenAxes(point, -BASEMAP.bearing), FRAME_ZOOM)
+  );
+}
+
+/**
+ * The zoom at which a panel-shaped frame fills the map panel.
+ *
+ * @param {L.Map} map The map.
+ * @param {L.Bounds} frame The frame, in turned pixels at FRAME_ZOOM.
+ * @returns {number}
+ */
+function frameZoom(map, frame) {
+  const scale = map.getSize().x / frame.getSize().x;
+  const snap = map.options.zoomSnap;
+  return Math.ceil((FRAME_ZOOM + Math.log2(scale)) / snap) * snap;
+}
+
+/**
+ * Pans the map back so the panel shows nothing past the campus frame.
+ *
+ * Leaflet's own maxBounds works north-and-east, so it cannot hold a
+ * turned rectangle; this does the same job along the turned axes.
+ *
+ * @param {L.Map} map The map.
+ * @param {L.Bounds} frame The frame, in turned pixels at FRAME_ZOOM.
+ */
+function keepInsideFrame(map, frame) {
+  const zoom = map.getZoom();
+  const scale = 2 ** (zoom - FRAME_ZOOM);
+  const half = map.getSize().divideBy(2);
+  const center = toScreenAxes(map.project(map.getCenter(), zoom), BASEMAP.bearing);
+
+  /** Clamps one axis, centring when the frame is narrower than the panel. */
+  function clamp(value, low, high) {
+    return low > high ? (low + high) / 2 : Math.min(Math.max(value, low), high);
+  }
+
+  const x = clamp(center.x, frame.min.x * scale + half.x, frame.max.x * scale - half.x);
+  const y = clamp(center.y, frame.min.y * scale + half.y, frame.max.y * scale - half.y);
+  if (Math.abs(x - center.x) < 0.5 && Math.abs(y - center.y) < 0.5) return;
+
+  map.panTo(map.unproject(toScreenAxes(L.point(x, y), -BASEMAP.bearing), zoom));
 }
 
 /**
@@ -82,29 +179,48 @@ function campusBounds(data) {
  * @param {Function} onLayersChange Called after a layer checkbox changes.
  */
 function createCampusMap(host, data, onLayersChange) {
-  const map = L.map(host, { zoomSnap: 0.25 });
-  map.fitBounds(campusBounds(data));
-  map.setMinZoom(map.getZoom());
+  const map = L.map(host, {
+    zoomSnap: 0.25,
+    rotate: true,
+    bearing: BASEMAP.bearing,
+    // The turn is fixed: no compass button, and no rotating by gesture.
+    rotateControl: false,
+    touchRotate: false,
+    shiftKeyRotate: false,
+    compassBearing: false,
+  });
 
-  // The theft zones decide the zoom; the crop is then whatever fills the
-  // panel at that zoom, so the map has no dead margins either side.
-  const bounds = map.getBounds();
-  map.setMaxBounds(bounds.pad(BASEMAP.panSlack));
-  map.options.maxBoundsViscosity = 1;
+  // Opens showing the whole campus, out to the four roads around it, and
+  // can't be zoomed out or panned past that. The frame is reshaped to the
+  // panel whenever the panel changes size.
+  const campus = campusFrame(map);
+  let frame = fitToPanel(map, campus);
+  map.setView(L.latLngBounds(frameCorners(map, frame)).getCenter(), frameZoom(map, frame));
+
+  const fitFrame = () => {
+    frame = fitToPanel(map, campus);
+    const zoom = frameZoom(map, frame);
+    map.setMinZoom(zoom);
+    if (map.getZoom() < zoom) map.setZoom(zoom, { animate: false });
+    keepInsideFrame(map, frame);
+    drawOutsideMask(frameCorners(map, frame));
+  };
+  map.on("moveend", () => keepInsideFrame(map, frame));
 
   // One pane per layer, so theft bubbles never hide the conflict rings
-  // drawn over them, whatever order they were switched on in.
-  map.createPane("mask").style.zIndex = 390;
-  map.createPane("routes").style.zIndex = 410;
-  map.createPane("gaps").style.zIndex = 415;
-  map.createPane("thefts").style.zIndex = 420;
-  map.createPane("conflicts").style.zIndex = 430;
+  // drawn over them, whatever order they were switched on in. The data
+  // panes sit in the pane that turns with the map; the label pane does
+  // not, so building names stay level.
+  const turned = map.getPane("rotatePane");
+  map.createPane("mask", turned).style.zIndex = 390;
+  map.createPane("routes", turned).style.zIndex = 410;
+  map.createPane("thefts", turned).style.zIndex = 420;
+  map.createPane("conflicts", turned).style.zIndex = 430;
   map.createPane("labels").style.zIndex = 440;
 
   CAMPUS_MAP.map = map;
   CAMPUS_MAP.overlays = L.layerGroup().addTo(map);
   CAMPUS_MAP.routeRenderer = L.canvas({ pane: "routes", tolerance: 4 });
-  CAMPUS_MAP.gapRenderer = L.canvas({ pane: "gaps", tolerance: 4 });
   CAMPUS_MAP.labels = buildingLabels(data);
   map.on("zoomend moveend", placeBuildingLabels);
 
@@ -112,7 +228,10 @@ function createCampusMap(host, data, onLayersChange) {
     attribution: BASEMAP.attribution,
     maxZoom: BASEMAP.maxZoom,
   }).addTo(map);
-  drawOutsideMask(bounds);
+  map.attributionControl.addAttribution(
+    CREDITS.filter((credit) => !credit.url).map((credit) => credit.label).join(" · ")
+  );
+  fitFrame();
 
   // The stylesheet re-tints the tiles if the reader's theme changes while
   // the page is open; the marks take their colours from the theme, so
@@ -132,7 +251,10 @@ function createCampusMap(host, data, onLayersChange) {
 
   // The host can change size without a window resize (a box above it
   // growing, say), so watch the host itself.
-  new ResizeObserver(() => map.invalidateSize()).observe(host);
+  new ResizeObserver(() => {
+    map.invalidateSize();
+    fitFrame();
+  }).observe(host);
 }
 
 /**
@@ -141,23 +263,17 @@ function createCampusMap(host, data, onLayersChange) {
  * Leaflet still loads a few tiles past the bounds while panning; dimming
  * them makes the edge of the data read as the edge of the map.
  *
- * @param {L.LatLngBounds} bounds The cropped area.
+ * @param {Array<L.LatLng>} corners The cropped area's corners.
  */
-function drawOutsideMask(bounds) {
+function drawOutsideMask(corners) {
   const world = [
     [-90, -180],
     [-90, 180],
     [90, 180],
     [90, -180],
   ];
-  const hole = [
-    bounds.getSouthWest(),
-    bounds.getSouthEast(),
-    bounds.getNorthEast(),
-    bounds.getNorthWest(),
-  ];
-
-  L.polygon([world, hole], {
+  if (CAMPUS_MAP.mask) CAMPUS_MAP.mask.remove();
+  CAMPUS_MAP.mask = L.polygon([world, corners], {
     pane: "mask",
     stroke: false,
     fillColor: cssColor("--bg"),
@@ -192,23 +308,6 @@ function layerControl(onChange) {
       node.append(row);
     });
 
-    node.append(el("div", "ml-title", "Colour routes by"));
-    node.append(
-      segmentedControl(
-        [
-          ["rides", "Rides"],
-          ["facility", "Facility"],
-        ],
-        STATE.routeColor,
-        (value) => {
-          STATE.routeColor = value;
-          syncLayerControl();
-          onChange();
-        },
-        "Colour routes by"
-      )
-    );
-
     // Clicks and scrolls on the panel must not pan or zoom the map.
     L.DomEvent.disableClickPropagation(node);
     L.DomEvent.disableScrollPropagation(node);
@@ -216,21 +315,6 @@ function layerControl(onChange) {
   };
 
   return control;
-}
-
-/**
- * Sets the layer panel's checkboxes and toggle from STATE, after something
- * other than the panel changed them.
- */
-function syncLayerControl() {
-  const node = CAMPUS_MAP.controls.getContainer();
-
-  node.querySelectorAll("input[type=checkbox]").forEach((box, index) => {
-    box.checked = STATE.mapLayers[MAP_LAYERS[index].key];
-  });
-  node.querySelectorAll(".seg button").forEach((button, index) => {
-    button.setAttribute("aria-pressed", String(["rides", "facility"][index] === STATE.routeColor));
-  });
 }
 
 /**
@@ -248,9 +332,6 @@ function updateCampusMap(context) {
   if (STATE.mapLayers.routes) {
     legendItems.push(...drawRouteLayer(overlays, data, counts.segmentRides));
   }
-  if (STATE.mapLayers.gaps) {
-    legendItems.push(...drawGapLayer(overlays, data, counts.segmentRides));
-  }
   if (STATE.mapLayers.thefts) {
     legendItems.push(...drawTheftLayer(overlays, data, incidentCounts, selectZone));
   }
@@ -258,12 +339,11 @@ function updateCampusMap(context) {
     legendItems.push(...drawConflictLayer(overlays, data, counts.conflictRides));
   }
 
+  // Building names are always shown.
   const { map, labels } = CAMPUS_MAP;
-  if (STATE.mapLayers.buildings && !map.hasLayer(labels)) {
+  if (!map.hasLayer(labels)) {
     labels.addTo(map);
     placeBuildingLabels();
-  } else if (!STATE.mapLayers.buildings && map.hasLayer(labels)) {
-    map.removeLayer(labels);
   }
 
   const legendNode = CAMPUS_MAP.legend.getContainer();
@@ -389,7 +469,6 @@ function drawRouteLayer(group, data, segmentRides) {
     .scaleSequential(d3.interpolateRgb(ramp[0], ramp[1]))
     .domain([0, Math.sqrt(maxRides)]);
 
-  const byFacility = STATE.routeColor === "facility";
   const renderer = CAMPUS_MAP.routeRenderer;
 
   ridden.forEach((feature) => {
@@ -398,84 +477,7 @@ function drawRouteLayer(group, data, segmentRides) {
       feature.geometry.coordinates.map(([lon, lat]) => [lat, lon]),
       {
         renderer,
-        color: byFacility
-          ? FACILITY_COLORS[feature.properties.facility] || cssColor("--muted")
-          : rideColor(Math.sqrt(rides)),
-        weight: strokeWidth(rides),
-        // Faded under the gap layer, so the gaps are what the eye finds.
-        opacity: STATE.mapLayers.gaps ? MAP.routeOpacityUnderGaps : 0.95,
-        lineCap: "round",
-      }
-    );
-    tooltipOn(line, () => segmentTooltip(feature, rides));
-    group.addLayer(line);
-  });
-
-  if (byFacility) {
-    const present = new Set(ridden.map((f) => f.properties.facility));
-    return FACILITIES.filter((f) => present.has(f.key)).map((f) => ({
-      label: f.label,
-      color: FACILITY_COLORS[f.key],
-      shape: "line",
-    }));
-  }
-
-  return [
-    { label: "Fewer rides", color: ramp[0], shape: "line" },
-    { label: `Busiest (${formatCount(maxRides)} rides)`, color: ramp[1], shape: "line" },
-  ];
-}
-
-/**
- * Draws the busy segments that have no proper bike facility.
- *
- * This is the project's question put on the map: where are many people
- * riding with nothing built for them? "Busy" is relative to the current
- * filters (the busiest quarter of ridden segments), so the layer still
- * answers after dark or on one day, when every count is smaller.
- *
- * @param {L.LayerGroup} group Where to draw.
- * @param {Object} data Output of loadData.
- * @param {Map<string, number>} segmentRides Filtered ride counts.
- * @returns {Array<Object>} Legend entries for this layer.
- */
-function drawGapLayer(group, data, segmentRides) {
-  const ridden = data.segmentFeatures.filter(
-    (feature) => segmentRides.get(feature.properties.segment_id) > 0
-  );
-  const rideCounts = ridden
-    .map((feature) => segmentRides.get(feature.properties.segment_id))
-    .sort(d3.ascending);
-  const threshold = Math.max(1, Math.ceil(d3.quantileSorted(rideCounts, MAP.gapRidesQuantile) || 1));
-  const maxRides = rideCounts[rideCounts.length - 1] || 1;
-
-  const adequate = new Set(FACILITIES.filter((f) => f.adequate).map((f) => f.key));
-  const gaps = ridden
-    .filter(
-      (feature) =>
-        segmentRides.get(feature.properties.segment_id) >= threshold &&
-        !adequate.has(feature.properties.facility)
-    )
-    .sort((a, b) =>
-      d3.ascending(
-        segmentRides.get(a.properties.segment_id),
-        segmentRides.get(b.properties.segment_id)
-      )
-    );
-
-  const strokeWidth = d3
-    .scaleSqrt()
-    .domain([threshold, maxRides])
-    .range([MAP.minSegmentStroke + 2, MAP.maxSegmentStroke + 1])
-    .clamp(true);
-
-  gaps.forEach((feature) => {
-    const rides = segmentRides.get(feature.properties.segment_id);
-    const line = L.polyline(
-      feature.geometry.coordinates.map(([lon, lat]) => [lat, lon]),
-      {
-        renderer: CAMPUS_MAP.gapRenderer,
-        color: MAP.gapColor,
+        color: rideColor(Math.sqrt(rides)),
         weight: strokeWidth(rides),
         opacity: 0.95,
         lineCap: "round",
@@ -485,109 +487,10 @@ function drawGapLayer(group, data, segmentRides) {
     group.addLayer(line);
   });
 
-  // Drawn exactly like the conflict points (an unsignalized one), since
-  // they mark the same thing: where riders are exposed.
-  const accent = cssColor("--accent");
-  const mixing = mixingPoints(gaps, segmentRides);
-  mixing.forEach((point) => {
-    const marker = L.circleMarker(point.latLng, {
-      pane: "conflicts",
-      radius: MAP.maxConflictRadius,
-      color: accent,
-      weight: 2,
-      fill: true,
-      // A transparent fill keeps the whole ring hoverable.
-      fillOpacity: 0,
-    });
-    tooltipOn(marker, () => mixingTooltip(point));
-    group.addLayer(marker);
-  });
-
   return [
-    {
-      label: `${threshold}+ rides, no bike facility (${formatCount(gaps.length)} segments)`,
-      color: MAP.gapColor,
-      shape: "line",
-    },
-    { label: `Busiest ${mixing.length} spots riders share with walkers or cars`, color: accent, shape: "ring" },
+    { label: "Fewer rides", color: ramp[0], shape: "line" },
+    { label: `Busiest (${formatCount(maxRides)} rides)`, color: ramp[1], shape: "line" },
   ];
-}
-
-/**
- * Picks the busiest facility-gap segments, spaced apart, as mixing points.
- *
- * Where many riders use a segment with nothing built for them, they share
- * it: with people walking on a shared walkway, with cars on a road. Like
- * the conflict points, these mark exposure, not crashes.
- *
- * @param {Array<Object>} gaps Gap segments from drawGapLayer.
- * @param {Map<string, number>} segmentRides Filtered ride counts.
- * @returns {Array<Object>} Up to MAP.mixingPointCount points, busiest first.
- */
-function mixingPoints(gaps, segmentRides) {
-  const FEET_PER_DEGREE_LAT = 364000;
-  const picked = [];
-
-  const busiestFirst = gaps
-    .slice()
-    .sort((a, b) =>
-      d3.descending(
-        segmentRides.get(a.properties.segment_id),
-        segmentRides.get(b.properties.segment_id)
-      )
-    );
-
-  for (const feature of busiestFirst) {
-    if (picked.length >= MAP.mixingPointCount) break;
-
-    const line = feature.geometry.coordinates;
-    const [lon, lat] = line[Math.floor(line.length / 2)];
-    const feetPerDegreeLon = FEET_PER_DEGREE_LAT * Math.cos((lat * Math.PI) / 180);
-
-    const tooClose = picked.some(
-      (point) =>
-        Math.hypot(
-          (point.lon - lon) * feetPerDegreeLon,
-          (point.lat - lat) * FEET_PER_DEGREE_LAT
-        ) < MAP.mixingPointSpacingFt
-    );
-    if (tooClose) continue;
-
-    picked.push({
-      feature,
-      lon,
-      lat,
-      latLng: [lat, lon],
-      rides: segmentRides.get(feature.properties.segment_id),
-    });
-  }
-
-  return picked;
-}
-
-/**
- * Builds the tooltip for a mixing point.
- *
- * @param {Object} point A point from mixingPoints.
- * @returns {string} Tooltip HTML.
- */
-function mixingTooltip(point) {
-  const properties = point.feature.properties;
-  const facility =
-    FACILITIES.find((f) => f.key === properties.facility) || { label: properties.facility };
-  const sharedWith =
-    properties.facility === "road, no bike facility" || properties.facility === "sharrow or signed route"
-      ? "Riders share the road with cars"
-      : properties.facility === "crossing"
-      ? "Riders cross with pedestrians and traffic"
-      : "Riders share the path with pedestrians";
-
-  return (
-    `<b>${routeLabel(properties)}</b>` +
-    `<div class="m">${facility.label} · ${properties.length_ft} ft</div>` +
-    `<div>${formatCount(point.rides)} rides · ${sharedWith}</div>` +
-    '<div class="m">Exposure, not crashes</div>'
-  );
 }
 
 /**
@@ -642,7 +545,10 @@ function drawTheftLayer(group, data, incidentCounts, onZoneClick) {
     .sort((a, b) => d3.descending(a.count, b.count));
 
   const maxCount = d3.max(zones, (z) => z.count) || 1;
-  const radius = d3.scaleSqrt().domain([0, maxCount]).range([0, MAP.maxTheftRadius]);
+  const radius = d3
+    .scaleSqrt()
+    .domain([0, maxCount])
+    .range([0, MAP.maxTheftRadius * MAP.ringScale]);
   const theft = cssColor("--theft");
 
   zones.forEach((zone) => {
@@ -651,7 +557,7 @@ function drawTheftLayer(group, data, incidentCounts, onZoneClick) {
 
     const marker = L.circleMarker([lat, lon], {
       pane: "thefts",
-      radius: zone.count ? radius(zone.count) : 2.5,
+      radius: zone.count ? radius(zone.count) : 2.5 * MAP.ringScale,
       color: selected ? cssColor("--ink") : zone.count ? theft : cssColor("--muted"),
       weight: selected ? 2.5 : 1,
       fillColor: theft,
@@ -672,22 +578,44 @@ function drawTheftLayer(group, data, incidentCounts, onZoneClick) {
 }
 
 /**
- * Builds the tooltip for a rack zone.
+ * Formats an hour of the day as a clock time.
+ *
+ * @param {number} hour 0 to 23.
+ * @returns {string} e.g. "6 PM".
+ */
+function formatClockHour(hour) {
+  const suffix = hour < 12 ? "AM" : "PM";
+  return `${hour % 12 || 12} ${suffix}`;
+}
+
+/**
+ * One labelled row in a tooltip.
+ *
+ * @param {string} label Short label.
+ * @param {string} value Value HTML.
+ * @returns {string} Row HTML.
+ */
+function tipRow(label, value) {
+  return `<div class="tip-row"><span>${label}</span><span>${value}</span></div>`;
+}
+
+/**
+ * Builds the tooltip for a rack zone: where it is and how many thefts.
  *
  * @param {Object} zone A zone with its filtered count.
  * @returns {string} Tooltip HTML.
  */
 function zoneTooltip(zone) {
-  const { name, rack_capacity, kind } = zone.properties;
-  const capacity =
-    rack_capacity != null
-      ? `${formatCount(rack_capacity)} rack spaces`
-      : "rack inventory not held";
+  const { name, kind } = zone.properties;
+  const incidents = filteredIncidents(DATA, { ...STATE, zoneId: zone.properties.zone_id });
+
+  const attempted = incidents.filter((i) => i.report_type === "attempted_theft").length;
+  const countNote = attempted ? ` <span class="m">(${attempted} attempted)</span>` : "";
 
   return (
     `<b>${name}</b>` +
-    `<div class="m">${kind === "off_campus" ? "Off campus · " : ""}${capacity}</div>` +
-    `<div>${zone.count} reported theft${zone.count === 1 ? "" : "s"}</div>`
+    `<div class="m">${kind === "off_campus" ? "Off campus" : "On campus"}</div>` +
+    `<div class="tip-big">${zone.count} reported theft${zone.count === 1 ? "" : "s"}${countNote}</div>`
   );
 }
 
@@ -710,7 +638,7 @@ function drawConflictLayer(group, data, conflictRides) {
   const radius = d3
     .scaleSqrt()
     .domain([0, maxCount])
-    .range([3, MAP.maxConflictRadius]);
+    .range([3, MAP.maxConflictRadius].map((r) => r * MAP.ringScale));
   const accent = cssColor("--accent");
 
   points.forEach((point) => {
@@ -758,27 +686,38 @@ function conflictPointsByRides(data, conflictRides) {
 }
 
 /**
- * Builds the tooltip for a conflict point.
+ * Builds the tooltip for a conflict point: the roads, how riders are
+ * protected there, and how much riding passes through, and when.
  *
  * @param {Object} point A conflict point with its filtered count.
  * @returns {string} Tooltip HTML.
  */
 function conflictTooltip(point) {
-  const properties = point.properties;
-  const roads = properties.major_roads.join(" / ");
-  const limit = properties.speed_limit_mph
-    ? `${properties.speed_limit_mph} mph`
-    : "limit not recorded";
-  const lanes = properties.lanes ? `${properties.lanes} lanes` : "";
-  const control = properties.signalized ? "Signalized" : "No signal";
-  const grade = properties.grade_separation_nearby
-    ? '<div class="m">Bike bridge or underpass nearby — riders may not cross here</div>'
-    : "";
+  const p = point.properties;
+  const roads = p.major_roads.filter((road) => !/^(On|Off) Ramp/.test(road));
+
+  const control = p.signalized
+    ? "Traffic signal"
+    : '<b class="warn">No signal</b>';
+  const treatments = p.city_crossing_treatment.map((t) =>
+    t.replace(/ Only$/, "").replace("Raised Refuge Island OR Curb Extension(s)", "Refuge island or curb extension")
+  );
+  if (p.osm_crossing.includes("marked") && !treatments.length) treatments.push("Marked crosswalk");
+  if (p.osm_crossing.includes("unmarked")) treatments.push("Unmarked crossing");
+
+  const busiest = d3.maxIndex(p.rides_by_hour);
+
+  const rows = [
+    tipRow("Crossing", [control, ...treatments].join(" · ")),
+    tipRow("Rides", `${p.rides_weekday} weekday · ${p.rides_weekend} weekend`),
+  ];
+  if (p.rides_by_hour[busiest] > 0) {
+    rows.push(tipRow("Busiest hour", `${formatClockHour(busiest)} (${p.rides_by_hour[busiest]} rides)`));
+  }
 
   return (
-    `<b>${roads}</b>` +
-    `<div class="m">${[limit, lanes].filter(Boolean).join(" · ")}</div>` +
-    `<div>${point.count} ride${point.count === 1 ? "" : "s"} · ${control}</div>` +
-    grade
+    `<b>${(roads.length ? roads : p.major_roads).join(" / ")}</b>` +
+    `<div class="tip-big">${point.count} ride${point.count === 1 ? "" : "s"} through here</div>` +
+    rows.join("")
   );
 }

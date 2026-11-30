@@ -24,28 +24,20 @@
       <div class="top-in">
         <div class="title-row">
           <h1>From Pavement to Protection <span>· Aggie Micro-Mobility Map</span></h1>
-          <span class="byline">Group 9 · CSCE 679 · Prof. Meng Xia</span>
+          <span class="byline">Group 9 · CSCE 679</span>
         </div>
-        <div class="shelf" id="shelf" role="group" aria-label="Filters for the map and every box"></div>
       </div>
     </header>
 
     <main class="main" id="main"></main>
 
-    <footer class="credits">
-      Route, network and basemap data ©
-      <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener"
-        >OpenStreetMap contributors</a
-      >. Vehicle data from Veo. Campus basemap and rack inventory from Texas
-      A&amp;M Transportation Services. Street and crossing layers from the City
-      of College Station. Theft reports from Texas A&amp;M UPD crime alerts and
-      the Clery crime log.
-    </footer>
-
     <!-- d3 v7.8.5 is vendored so the page works without a network connection. -->
     <script src="js/lib/d3.min.js"></script>
     <!-- Leaflet 1.9.4, vendored likewise; only the map tiles need the network. -->
     <script src="js/lib/leaflet/leaflet.js"></script>
+    <!-- leaflet-rotate 0.2.8 (GPL-3.0, see its LICENSE), vendored likewise:
+         turns the map so the campus grid runs across the screen. -->
+    <script src="js/lib/leaflet-rotate/leaflet-rotate.js"></script>
 
     <script src="js/config.js"></script>
     <script src="js/state.js"></script>
@@ -54,7 +46,6 @@
     <script src="js/components/tooltip.js"></script>
     <script src="js/components/ui.js"></script>
     <script src="js/components/map.js"></script>
-    <script src="js/components/charts.js"></script>
 
     <script src="js/sections/dashboard.js"></script>
 

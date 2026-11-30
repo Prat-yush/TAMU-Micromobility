@@ -5,12 +5,12 @@ campus. It covers where and when people ride, where the infrastructure falls
 short, and where thefts and conflicts happen. Built with Python and D3.js as
 a course project.
 
-[![The dashboard: a campus map with the busiest routes and conflict points, beside 1,859 rides, 61 percent of ride-miles with no bike facility, 26 of 49 conflict points with no traffic signal, and 121 reported thefts](docs/images/dashboard-preview.png)](docs/images/dashboard-preview.png)
+[![The dashboard: a full-screen campus map, turned so the street grid runs square to the screen, showing the busiest routes, conflict points and building names](docs/images/dashboard-preview.png)](docs/images/dashboard-preview.png)
 
-One screen: an OpenStreetMap campus map in the middle, cropped to the area
-the theft reports cover, with switchable layers for the busiest routes,
-conflict points and theft zones. Smaller views sit either side of it, and
-one filter shelf narrows everything. **[Open the live dashboard](https://prat-yush.github.io/TAMU-Micromobility/)**, or [run it locally](#setup).
+One screen: an OpenStreetMap campus map filling everything below the title,
+turned 45° so the campus street grid runs square to the screen and cropped to
+the campus, with switchable layers for the busiest routes, conflict points and
+theft zones. **[Open the live dashboard](https://prat-yush.github.io/TAMU-Micromobility/)**, or [run it locally](#setup).
 
 There's no server. Scrapers collect raw data, a Python pipeline turns it into
 static JSON, and the D3 frontend loads that JSON directly from GitHub Pages.
