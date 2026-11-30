@@ -30,9 +30,7 @@ const STATE = {
   zoneId: null,
 
   /** Which map layers are switched on, keyed as in MAP_LAYERS. */
-  mapLayers: { routes: true, gaps: false, conflicts: true, thefts: false, buildings: true },
-  /** "rides" or "facility": what colours the route layer. */
-  routeColor: "rides",
+  mapLayers: { routes: true, conflicts: true, thefts: false },
 };
 
 /** The month the UPD crime-alert list begins, which changes coverage. */

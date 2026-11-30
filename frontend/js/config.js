@@ -58,9 +58,6 @@ const FACILITIES = [
   { key: "road, no bike facility", label: "Road, no bike facility", adequate: false },
 ];
 
-/** The two categories the story is about, used for the headline figure. */
-const GAP_FACILITIES = ["shared walkway", "road, no bike facility"];
-
 /**
  * Colour per facility category. Warm hues mark the gap categories, cool
  * hues the ones that serve riders, so the map reads without the legend.
@@ -86,25 +83,11 @@ const MAP = {
   maxTheftRadius: 22,
   /** Radius for the largest conflict marker. */
   maxConflictRadius: 15,
+  /** Scales every theft and conflict ring, so they read at campus zoom. */
+  ringScale: 2.5,
   /** Ride-count ramps, quiet to busy: busy is the brighter end on dark tiles. */
   rideRampDark: ["#1d4f91", "#bfe3ff"],
   rideRampLight: ["#9ecae1", "#08306b"],
-  /**
-   * The facility-gap layer marks segments at or above this quantile of
-   * ride counts (0.75 = the busiest quarter) whose facility is not
-   * `adequate` in FACILITIES.
-   */
-  gapRidesQuantile: 0.75,
-  gapColor: "#ff3b30",
-  /**
-   * The gap layer also marks its busiest few segments as mixing points,
-   * where riders share space with pedestrians or cars. Points are kept at
-   * least this far apart so they don't all land on one walkway.
-   */
-  mixingPointCount: 4,
-  mixingPointSpacingFt: 800,
-  /** Opacity of the ordinary route layer while the gap layer is on. */
-  routeOpacityUnderGaps: 0.35,
   /**
    * Zoom at which priority-2 building labels (residence halls) appear.
    * Below it they would crowd the landmarks out.
@@ -125,32 +108,39 @@ const BASEMAP = {
     '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
   maxZoom: 19,
   /**
-   * Margin around the theft zones, in degrees (about a quarter mile), so
-   * routes just past the outermost zones stay on the map.
+   * Degrees the map is turned clockwise. The campus street grid runs
+   * about 45° off north, so this lays it square to the screen, with the
+   * long west-to-east spread of campus running across it.
    */
-  boundsPadDegrees: 0.004,
-  /** How far past the cropped area a reader can pan, as a fraction of it. */
-  panSlack: 0.05,
+  bearing: 45,
   /** Opacity of the shade over everything outside the cropped area. */
   maskOpacity: 0.75,
+};
+
+/**
+ * The campus area the map opens on and can't be panned or zoomed out of.
+ *
+ * One point on each road that bounds campus; the map frames all four,
+ * turned with the map, plus the margin. Points are [lat, lon] on the
+ * OpenStreetMap road lines.
+ */
+const CAMPUS_FRAME = {
+  anchors: [
+    { road: "Harvey Mitchell Parkway (west)", latLng: [30.5955261, -96.3592795] },
+    { road: "Texas Avenue (east)", latLng: [30.6185025, -96.3232442] },
+    { road: "George Bush Drive (south)", latLng: [30.5934232, -96.3518454] },
+    // Past University Drive, so all of Northgate is in view.
+    { road: "Cherry Street, Northgate (north)", latLng: [30.6234506, -96.3465606] },
+  ],
+  marginFt: 1500,
 };
 
 /** The switchable map layers, in the order the checkboxes list them. */
 const MAP_LAYERS = [
   { key: "routes", label: "Busiest routes" },
-  { key: "gaps", label: "Busy, no bike facility" },
   { key: "conflicts", label: "Conflict points" },
   { key: "thefts", label: "Theft zones" },
-  { key: "buildings", label: "Building names" },
 ];
-
-/** Shared chart geometry, in pixels. */
-const CHART = {
-  barRowHeight: 26,
-  barLabelWidth: 180,
-  margin: { top: 12, right: 18, bottom: 32, left: 40 },
-  tooltipFadeMs: 110,
-};
 
 /** Human labels for values that appear raw in the data. */
 const LABELS = {
@@ -160,27 +150,6 @@ const LABELS = {
   },
   reportType: { theft: "Theft", attempted_theft: "Attempted theft" },
   weekday: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"],
-};
-
-/**
- * Caveats the data guide asks the page to surface, quoted where a view
- * could mislead without them.
- */
-const CAVEATS = {
-  coverage:
-    "Veo data covers Oct 10–14, 2026 only, and no day was recorded before " +
-    "9:50 AM, so there is no morning commute in this data. Compare rates, " +
-    "not totals.",
-  routes:
-    "Routes between one-minute GPS positions are inferred. Counts per " +
-    "segment are reliable in aggregate, but where a sidewalk runs beside a " +
-    "road the data cannot tell which one a rider used.",
-  conflicts:
-    "These points show exposure to traffic, not crashes. Usable campus " +
-    "micromobility crash data does not exist.",
-  thefts:
-    "Reported thefts only. A zone with none is not necessarily safe, and " +
-    "4 reports could not be placed on a zone.",
 };
 
 /** Credit line the data guide requires wherever route data is shown. */
