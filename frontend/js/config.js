@@ -83,6 +83,16 @@ const MAP = {
   maxTheftRadius: 22,
   /** Radius for the largest conflict marker. */
   maxConflictRadius: 15,
+  /**
+   * Conflict points with fewer rides than this share of the busiest one
+   * are left off, so the map shows where riding meets traffic most.
+   */
+  minConflictShare: 0.05,
+  /**
+   * Extra gap, in pixels, a smaller conflict ring needs from a bigger one
+   * to be drawn. A ring that would overlap a busier ring is hidden.
+   */
+  conflictRingGap: 2,
   /** Scales every theft and conflict ring, so they read at campus zoom. */
   ringScale: 2.5,
   /** Ride-count ramps, quiet to busy: busy is the brighter end on dark tiles. */
