@@ -22,6 +22,13 @@ const CAMPUS_MAP = {
   legend: null,
   /** The shade outside the cropped area, redrawn when the panel resizes. */
   mask: null,
+  /**
+   * Conflict rings get their own group: which rings overlap depends on
+   * the zoom, so they are redrawn on every zoom, not only on filter changes.
+   */
+  conflicts: null,
+  /** Redraws the conflict rings for the current zoom, or null when they are off. */
+  redrawConflicts: null,
 };
 
 /**
@@ -220,6 +227,8 @@ function createCampusMap(host, data, onLayersChange) {
 
   CAMPUS_MAP.map = map;
   CAMPUS_MAP.overlays = L.layerGroup().addTo(map);
+  CAMPUS_MAP.conflicts = L.layerGroup().addTo(map);
+  map.on("zoomend", () => CAMPUS_MAP.redrawConflicts?.());
   CAMPUS_MAP.routeRenderer = L.canvas({ pane: "routes", tolerance: 4 });
   CAMPUS_MAP.labels = buildingLabels(data);
   map.on("zoomend moveend", placeBuildingLabels);
@@ -335,8 +344,15 @@ function updateCampusMap(context) {
   if (STATE.mapLayers.thefts) {
     legendItems.push(...drawTheftLayer(overlays, data, incidentCounts, selectZone));
   }
+  CAMPUS_MAP.conflicts.clearLayers();
+  CAMPUS_MAP.redrawConflicts = null;
   if (STATE.mapLayers.conflicts) {
-    legendItems.push(...drawConflictLayer(overlays, data, counts.conflictRides));
+    const redraw = () => {
+      CAMPUS_MAP.conflicts.clearLayers();
+      return drawConflictLayer(CAMPUS_MAP.conflicts, data, counts.conflictRides);
+    };
+    CAMPUS_MAP.redrawConflicts = redraw;
+    legendItems.push(...redraw());
   }
 
   // Building names are always shown.
@@ -578,17 +594,6 @@ function drawTheftLayer(group, data, incidentCounts, onZoneClick) {
 }
 
 /**
- * Formats an hour of the day as a clock time.
- *
- * @param {number} hour 0 to 23.
- * @returns {string} e.g. "6 PM".
- */
-function formatClockHour(hour) {
-  const suffix = hour < 12 ? "AM" : "PM";
-  return `${hour % 12 || 12} ${suffix}`;
-}
-
-/**
  * One labelled row in a tooltip.
  *
  * @param {string} label Short label.
@@ -641,11 +646,10 @@ function drawConflictLayer(group, data, conflictRides) {
     .range([3, MAP.maxConflictRadius].map((r) => r * MAP.ringScale));
   const accent = cssColor("--accent");
 
-  points.forEach((point) => {
-    const [lon, lat] = point.feature.geometry.coordinates;
-    const marker = L.circleMarker([lat, lon], {
+  visibleConflictRings(points, radius, maxCount).forEach(({ point, latLng, r }) => {
+    const marker = L.circleMarker(latLng, {
       pane: "conflicts",
-      radius: radius(point.count),
+      radius: r,
       color: accent,
       weight: 2,
       fill: true,
@@ -663,6 +667,41 @@ function drawConflictLayer(group, data, conflictRides) {
     { label: "Meets a major road, no signal", color: accent, shape: "ring" },
     { label: "Signalized", color: accent, shape: "ring-dashed" },
   ];
+}
+
+/**
+ * Picks the conflict rings worth drawing at the current zoom.
+ *
+ * Quiet points (below MAP.minConflictShare of the busiest) are dropped.
+ * Then, busiest first, a ring is kept only if it clears every ring
+ * already kept, so a small ring never sits under a bigger one. Rings
+ * keep their pixel size as the map zooms, so zooming in spreads them out
+ * and lets hidden ones come back.
+ *
+ * @param {Array<Object>} points Output of conflictPointsByRides, busiest first.
+ * @param {Function} radius Ride count to ring radius, in pixels.
+ * @param {number} maxCount Rides at the busiest point.
+ * @returns {Array<{point: Object, latLng: L.LatLng, r: number}>} Rings to draw.
+ */
+function visibleConflictRings(points, radius, maxCount) {
+  const { map } = CAMPUS_MAP;
+  const minCount = maxCount * MAP.minConflictShare;
+  const kept = [];
+
+  points
+    .filter((point) => point.count >= minCount)
+    .forEach((point) => {
+      const [lon, lat] = point.feature.geometry.coordinates;
+      const latLng = L.latLng(lat, lon);
+      const xy = map.latLngToLayerPoint(latLng);
+      const r = radius(point.count);
+      const clear = kept.every(
+        (ring) => xy.distanceTo(ring.xy) >= ring.r + r + MAP.conflictRingGap
+      );
+      if (clear) kept.push({ point, latLng, xy, r });
+    });
+
+  return kept;
 }
 
 /**
@@ -686,10 +725,10 @@ function conflictPointsByRides(data, conflictRides) {
 }
 
 /**
- * Builds the tooltip for a conflict point: the roads, how riders are
- * protected there, and how much riding passes through, and when.
+ * Builds the tooltip for a conflict point: the roads and how riders are
+ * protected where they cross.
  *
- * @param {Object} point A conflict point with its filtered count.
+ * @param {Object} point A conflict point.
  * @returns {string} Tooltip HTML.
  */
 function conflictTooltip(point) {
@@ -705,19 +744,8 @@ function conflictTooltip(point) {
   if (p.osm_crossing.includes("marked") && !treatments.length) treatments.push("Marked crosswalk");
   if (p.osm_crossing.includes("unmarked")) treatments.push("Unmarked crossing");
 
-  const busiest = d3.maxIndex(p.rides_by_hour);
-
-  const rows = [
-    tipRow("Crossing", [control, ...treatments].join(" · ")),
-    tipRow("Rides", `${p.rides_weekday} weekday · ${p.rides_weekend} weekend`),
-  ];
-  if (p.rides_by_hour[busiest] > 0) {
-    rows.push(tipRow("Busiest hour", `${formatClockHour(busiest)} (${p.rides_by_hour[busiest]} rides)`));
-  }
-
   return (
     `<b>${(roads.length ? roads : p.major_roads).join(" / ")}</b>` +
-    `<div class="tip-big">${point.count} ride${point.count === 1 ? "" : "s"} through here</div>` +
-    rows.join("")
+    tipRow("Crossing", [control, ...treatments].join(" · "))
   );
 }
